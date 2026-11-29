@@ -151,6 +151,22 @@ class TestControlPanelSmoke(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.win.server_instance.clipboard_content, "ordinary text")
 
+    def test_copied_pairing_code_never_reaches_other_devices(self):
+        # Anyone on the Wi-Fi can read the shared clipboard; with the code they could pair first.
+        self.win._set_clipboard_switches(True)
+        code = self.win.server_instance.start_device_pairing()["code"]
+        try:
+            self.win._copy_pair_code()
+            self.app.processEvents()
+            self.win._ignore_clipboard_until = 0  # a minute later
+            self.win._set_clipboard_switches(False)
+            self.win._set_clipboard_switches(True)  # turning sync on re-reads the clipboard
+            self.app.processEvents()
+            self.assertEqual(QApplication.clipboard().text(), code)
+            self.assertNotEqual(self.win.server_instance.clipboard_content, code)
+        finally:
+            self.win.server_instance.cancel_device_pairing()
+
     def test_cloud_clipboard_opt_out_counts_as_private(self):
         from PySide6.QtCore import QByteArray, QMimeData
         fmt = 'application/x-qt-windows-mime;value="CanUploadToCloudClipboard"'

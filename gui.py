@@ -25,7 +25,7 @@ from pathlib import Path
 os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "1"
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QLockFile, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QLockFile, QMimeData, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import (
     QAction,
@@ -1557,8 +1557,12 @@ class MainWindow(QMainWindow):
         active = self.server_instance.get_active_pairing()
         if not active:
             return
-        self._ignore_clipboard_until = time.monotonic() + 2.0
-        QApplication.clipboard().setText(active["code"])
+        # Marked the way password managers mark secrets: clipboard sync (and Windows clipboard
+        # history) skip it for good, not just for a moment. Anyone on the Wi-Fi can read the sync.
+        mime = QMimeData()
+        mime.setText(active["code"])
+        mime.setData('application/x-qt-windows-mime;value="ExcludeClipboardContentFromMonitorProcessing"', QByteArray(b"\x01"))
+        QApplication.clipboard().setMimeData(mime)
         self._append_log("Copied 6-digit device pairing code to clipboard.", "info")
 
     def _tick_pairing_countdown(self):

@@ -99,6 +99,51 @@ class TestServerParallelChunks(unittest.TestCase):
         self.assertTrue(r1_again.get_json()["completed"])
         self.assertEqual(os.listdir(self.cfg.save_directory), ["dup.bin"])
 
+    def test_failed_duplicate_leaving_last_still_finalizes(self):
+        # A stalled duplicate of chunk 1 (e.g. an XHR aborted by Pause) is still open when the
+        # real chunk 1 lands, so that reply says completed:false. The duplicate then fails and is
+        # the last request to leave: it must finalize, or the file is never saved.
+        import json
+        import socket
+        httpd = make_server("127.0.0.1", 0, self.server.app, threaded=True, request_handler=NearBeamRequestHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            port = httpd.server_port
+            p0, p1 = b"A" * 1000, b"B" * 1000
+            full = p0 + p1
+
+            def headers(idx, offset, length):
+                return {"X-Parallel": "1", "X-Session-Id": "race-1", "X-Filename": "race.bin",
+                        "X-Chunk-Index": str(idx), "X-Total-Chunks": "2", "X-Chunk-Offset": str(offset),
+                        "X-File-Size": str(len(full)), "Content-Length": str(length),
+                        "Content-Type": "application/octet-stream"}
+
+            stale = socket.create_connection(("127.0.0.1", port))
+            head = "".join(f"{k}: {v}\r\n" for k, v in headers(1, len(p0), len(p1)).items())
+            stale.sendall(f"POST /api/upload/chunk HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n".encode() + p1[:10])
+            deadline = time.time() + 5
+            while time.time() < deadline and (self.server._parallel_sessions.get("race-1") or {}).get("active_writers") != 1:
+                time.sleep(0.02)
+
+            for idx, part, offset in ((0, p0, 0), (1, p1, len(p0))):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/upload/chunk", data=part,
+                                             headers=headers(idx, offset, len(part)), method="POST")
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    reply = json.loads(resp.read())
+            self.assertFalse(reply["completed"])  # the stalled duplicate is still open
+
+            stale.close()
+            saved = os.path.join(self.cfg.save_directory, "race.bin")
+            deadline = time.time() + 5
+            while time.time() < deadline and not os.path.exists(saved):
+                time.sleep(0.05)
+            with open(saved, "rb") as f:
+                self.assertEqual(f.read(), full)
+            self.assertTrue(self.client.get("/api/upload/status/race-1").get_json()["completed"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_zero_byte_parallel_upload_completes_cleanly(self):
         r = self._post_chunk("zero-1", "empty.txt", b"", 0, 1, 0, 0)
         self.assertEqual(r.status_code, 200, r.data)
@@ -510,6 +555,65 @@ class TestOutgoingTransferParallel(unittest.TestCase):
         self.assertIn("simulated worker boom", done.get("msg", ""))
 
 
+class TestOutgoingTransferConfirmsCompletion(unittest.TestCase):
+    """A sender reports success only once the receiver says the file is complete."""
+
+    def _send_to_fake_peer(self, status_completed: bool):
+        import http.server
+        import json
+        from ui import transfer as tx_mod
+        status_paths = []
+
+        class Peer(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):  # every chunk lands, but a stalled duplicate keeps the file open
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self._reply({"success": True, "completed": False})
+
+            def do_GET(self):
+                status_paths.append(self.path)
+                self._reply({"completed": status_completed})
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Peer)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        tmp = tempfile.mkdtemp(prefix="nb_confirm_")
+        try:
+            src = os.path.join(tmp, "f.bin")
+            with open(src, "wb") as f:
+                f.write(b"x" * 1000)
+            done = []
+            with mock.patch.object(tx_mod, "CONFIRM_TIMEOUT", 1.0):
+                tx = tx_mod.OutgoingTransfer(f"http://127.0.0.1:{httpd.server_port}/api/upload", "peer", src,
+                                             on_done=lambda ok, msg: done.append((ok, msg)))
+                tx._abort_remote = lambda timeout=2.0: None
+                tx.run()
+            return done[0], status_paths
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_success_needs_the_receivers_word(self):
+        (ok, msg), _ = self._send_to_fake_peer(status_completed=False)
+        self.assertFalse(ok)
+        self.assertIn("didn't confirm", msg)
+        (ok, _), paths = self._send_to_fake_peer(status_completed=True)
+        self.assertTrue(ok)
+        self.assertTrue(paths[0].startswith("/api/upload/status/desk_"))
+
+
 class TestWebParallelAndReceivedContracts(unittest.TestCase):
     def test_app_js_parallel_transfer_manager_and_received_folder_contracts(self):
         import subprocess
@@ -529,8 +633,11 @@ class TestWebParallelAndReceivedContracts(unittest.TestCase):
             "file.folder",
             "completed.clear()",
             "if (!t.paused)",
+            "this.confirmCompletion(t)",
         ):
             self.assertIn(token, src, f"Missing expected JS contract token: {token}")
+        # All chunks acknowledged is not success: only completed:true or the PC's status is.
+        self.assertNotIn("this.completeTransfer(t, resp.file || null)", src)
 
         # Verify syntax with Node if available
         res = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True)

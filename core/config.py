@@ -33,6 +33,7 @@ def legacy_config_paths() -> list[Path]:
 
 
 VALID_ORGANIZE_MODES = ("off", "type", "date", "device")
+RECEIVED_FILES_LIMIT = 2000
 
 
 class ConfigManager:
@@ -99,6 +100,9 @@ class ConfigManager:
                     self.data["safe_folders"] = []
                 if not isinstance(self.data.get("transfer_history"), list):
                     self.data["transfer_history"] = []
+                if not isinstance(self.data.get("received_files"), list):
+                    self.data["received_files"] = []
+                self.data["received_files"] = [p for p in self.data["received_files"] if isinstance(p, str) and p]
                 raw_trusted = self.data.get("trusted_devices")
                 if not isinstance(raw_trusted, list):
                     self.data["trusted_devices"] = []
@@ -361,8 +365,19 @@ class ConfigManager:
             history.insert(0, record)
             if len(history) > 100:
                 del history[100:]
+            if record["direction"] == "received" and "saved_path" in record:
+                # Other devices may browse only files NearBeam saved (and the save folder's own
+                # loose files), never the rest of the folder the user picked to save into.
+                received = self.data.setdefault("received_files", [])
+                received.append(record["saved_path"])
+                del received[:-RECEIVED_FILES_LIMIT]
             self.save()
         return record
+
+    def get_received_files(self) -> list[str]:
+        """Paths of files NearBeam saved, oldest first (the last RECEIVED_FILES_LIMIT)."""
+        with self._lock:
+            return list(self.data.get("received_files") or [])
 
     def clear_transfer_history(self):
         """Clears all saved transfer history records."""

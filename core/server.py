@@ -13,6 +13,7 @@ import os
 import queue
 import re
 import selectors
+import shutil
 import stat
 import sys
 import tempfile
@@ -392,6 +393,8 @@ from core.thumbnails import THUMB_PX, is_thumbnailable, make_thumbnail, shutdown
 from core.version import APP_VERSION, check_for_updates
 
 TRUST_COOKIE_NAME = "nearbeam_trust"
+# A parallel upload reserves its whole declared size up front; never let one take the drive below this.
+DISK_RESERVE_BYTES = 1024 ** 3
 PAIR_CODE_TTL_SECONDS = 120
 PAIR_CODE_MAX_ATTEMPTS = 5
 TRUST_COOKIE_MAX_AGE = 365 * 24 * 3600
@@ -505,6 +508,15 @@ def remove_stale_uploads(save_dir: str, max_age: float = 24 * 3600):
                             pass
         except OSError:
             continue
+
+
+def no_script_inline(resp):
+    """Previews show files from other devices inline on NearBeam's own origin: an uploaded .html or
+    .svg opened there must not run scripts, which could use a paired phone's delete rights."""
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    if resp.mimetype != "application/pdf":  # browsers won't show a PDF in a sandbox; a PDF can't script the page
+        resp.headers["Content-Security-Policy"] = "sandbox"
+    return resp
 
 
 def format_size(size_bytes: int) -> str:
@@ -624,12 +636,10 @@ def is_link_or_junction(path: str) -> bool:
     return False
 
 
-def _filter_walk_dirs(root_real: str, walk_root: str, dirnames: list[str], seen_dirs: set[str], skip_hidden: bool = False):
+def _filter_walk_dirs(root_real: str, walk_root: str, dirnames: list[str], seen_dirs: set[str]):
     """Prunes dirnames in-place to block symlink/junction cycles and escapes outside root_real."""
     kept = []
     for d in dirnames:
-        if skip_hidden and d.startswith("."):
-            continue
         full = os.path.join(walk_root, d)
         if is_link_or_junction(full) or not inside_folder(root_real, full):
             continue
@@ -766,6 +776,7 @@ class NearBeamServer:
         self._session_locks: Dict[str, threading.Lock] = {}
         self._cancelled_uploads: "OrderedDict[str, float]" = OrderedDict()
         self._parallel_sessions: Dict[str, Dict[str, Any]] = {}
+        self._prealloc_lock = threading.Lock()  # free-space check + reservation as one step
 
         self.current_ip = get_local_ip()
         threading.Thread(target=self._watch_network, daemon=True).start()
@@ -1790,17 +1801,26 @@ class NearBeamServer:
                 temp_path = os.path.join(save_dir, f".{session_id}.tmp")
                 if os.path.exists(temp_path):
                     return jsonify({"error": "Session is already active in sequential mode"}), 409
-                try:
-                    with open(temp_path, "wb") as prealloc:
-                        if file_size > 0:
-                            prealloc.truncate(file_size)
-                except OSError:
+                with self._prealloc_lock:
+                    # Preallocating takes the declared size from the disk at once, before any data:
+                    # one request could otherwise fill the drive without sending a byte.
                     try:
-                        if os.path.exists(temp_path):
-                            os.remove(temp_path)
+                        free = shutil.disk_usage(save_dir).free
                     except OSError:
-                        pass
-                    raise
+                        free = None
+                    if free is not None and file_size > free - DISK_RESERVE_BYTES:
+                        return jsonify({"error": "Not enough free space on the PC"}), 507
+                    try:
+                        with open(temp_path, "wb") as prealloc:
+                            if file_size > 0:
+                                prealloc.truncate(file_size)
+                    except OSError:
+                        try:
+                            if os.path.exists(temp_path):
+                                os.remove(temp_path)
+                        except OSError:
+                            pass
+                        raise
                 sess = {
                     "temp_path": temp_path,
                     "dest_dir": dest_dir,  # locked for session (e.g. across midnight in date mode)
@@ -1882,6 +1902,32 @@ class NearBeamServer:
         except BaseException as exc:
             stream_exc = exc
 
+        def _finalize_if_complete_locked():
+            # Whichever request leaves last finalizes, a failed one too: a stalled duplicate of a
+            # chunk another request already delivered would otherwise strand the finished file.
+            if (
+                len(sess["received_chunks"]) != sess["total_chunks"]
+                or sess["active_writers"] != 0
+                or sess["finalized"]
+                or self._is_upload_cancelled(session_id)
+            ):
+                return None
+            actual_size = os.path.getsize(temp_path) if os.path.isfile(temp_path) else -1
+            if actual_size != sess["file_size"] or not self._ranges_cover_file(
+                sess["chunk_ranges"].values(), sess["file_size"]
+            ):
+                return jsonify({"error": "Parallel chunks do not cover full file size"}), 400
+            sess["finalized"] = True
+            file_info = self._complete_received_upload(
+                session_id=session_id,
+                temp_path=temp_path,
+                dest_dir=sess["dest_dir"],
+                filename=sess["filename"],
+                peer=peer,
+                log_template=log_template,
+            )
+            return jsonify({"success": True, "completed": True, "file": file_info})
+
         # File handle is guaranteed closed here; hold session_lock continuously through
         # active_writers decrement, byte-coverage verification, and atomic finalization.
         cleanup_tmp = False
@@ -1897,6 +1943,9 @@ class NearBeamServer:
                 if chunk_index not in sess["received_chunks"]:
                     sess["chunk_progress"][chunk_index] = 0
                     sess["chunk_ranges"].pop(chunk_index, None)
+                done = _finalize_if_complete_locked()
+                if done is not None:
+                    return done
                 raise stream_exc
             else:
                 short_read = expected_cl is not None and written != expected_cl
@@ -1905,6 +1954,9 @@ class NearBeamServer:
                     if chunk_index not in sess["received_chunks"]:
                         sess["chunk_progress"][chunk_index] = 0
                         sess["chunk_ranges"].pop(chunk_index, None)
+                    done = _finalize_if_complete_locked()
+                    if done is not None:
+                        return done
                     err_msg = (
                         "Chunk exceeds declared X-File-Size"
                         if overflow
@@ -1916,40 +1968,17 @@ class NearBeamServer:
                 sess["chunk_progress"][chunk_index] = written
                 sess["chunk_ranges"][chunk_index] = (offset, offset + written)
 
-                if (
-                    len(sess["received_chunks"]) == sess["total_chunks"]
-                    and sess["active_writers"] == 0
-                    and not sess["finalized"]
-                ):
-                    actual_size = os.path.getsize(temp_path) if os.path.isfile(temp_path) else -1
-                    if actual_size != sess["file_size"] or not self._ranges_cover_file(
-                        sess["chunk_ranges"].values(), sess["file_size"]
-                    ):
-                        return jsonify({"error": "Parallel chunks do not cover full file size"}), 400
-                    if self._is_upload_cancelled(session_id):
-                        cleanup_tmp = True
-                        with self._upload_state_lock:
-                            self._parallel_sessions.pop(session_id, None)
-                    else:
-                        sess["finalized"] = True
-                        file_info = self._complete_received_upload(
-                            session_id=session_id,
-                            temp_path=temp_path,
-                            dest_dir=sess["dest_dir"],
-                            filename=sess["filename"],
-                            peer=peer,
-                            log_template=log_template,
-                        )
-                        return jsonify({"success": True, "completed": True, "file": file_info})
+                done = _finalize_if_complete_locked()
+                if done is not None:
+                    return done
+                sess["last_active"] = time.time()
+                _emit_aggregate_progress_locked(written)
+                if self._is_upload_cancelled(session_id) and sess["active_writers"] == 0:
+                    cleanup_tmp = True
+                    with self._upload_state_lock:
+                        self._parallel_sessions.pop(session_id, None)
                 else:
-                    sess["last_active"] = time.time()
-                    _emit_aggregate_progress_locked(written)
-                    if self._is_upload_cancelled(session_id) and sess["active_writers"] == 0:
-                        cleanup_tmp = True
-                        with self._upload_state_lock:
-                            self._parallel_sessions.pop(session_id, None)
-                    else:
-                        return jsonify({"success": True, "completed": False, "chunk_index": chunk_index})
+                    return jsonify({"success": True, "completed": False, "chunk_index": chunk_index})
 
         if cleanup_tmp:
             try:
@@ -2226,7 +2255,7 @@ class NearBeamServer:
                 return jsonify({"error": "File not found"}), 404
 
             mime_type, _ = mimetypes.guess_type(real_target)
-            return send_file(real_target, mimetype=mime_type or "application/octet-stream", conditional=True)
+            return no_script_inline(send_file(real_target, mimetype=mime_type or "application/octet-stream", conditional=True))
 
         @app.route("/api/safelist/thumb")
         def api_safelist_thumb():
@@ -2622,7 +2651,7 @@ class NearBeamServer:
             if not item or not os.path.isfile(item["path"]):
                 return jsonify({"error": "File is no longer available on the PC"}), 404
             mime_type, _ = mimetypes.guess_type(item["path"])
-            return send_file(item["path"], mimetype=mime_type or "application/octet-stream", conditional=True)
+            return no_script_inline(send_file(item["path"], mimetype=mime_type or "application/octet-stream", conditional=True))
 
         @app.route("/api/batches/<batch_id>/thumb/<item_id>")
         def api_batches_thumb_item(batch_id, item_id):
@@ -3140,6 +3169,9 @@ class NearBeamServer:
                 resp["batch"] = batch
             return jsonify(resp)
 
+        def _path_key(path: str) -> str:
+            return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
         def _resolve_received_file(filepath: str) -> Optional[str]:
             save_dir = config.save_directory
             norm = (filepath or "").replace("\\", "/").lstrip("/")
@@ -3153,45 +3185,54 @@ class NearBeamServer:
             real_target = os.path.realpath(target)
             if not os.path.isfile(real_target):
                 return None
+            # In a subfolder, only a file NearBeam saved itself: the listing shows nothing else.
+            if len(parts) > 1 and _path_key(target) not in {_path_key(p) for p in config.get_received_files()}:
+                return None
             return real_target
 
         @app.route("/api/received")
         def api_received():
-            """Lists files in the auto-save directory (including auto-organized subfolders)."""
+            """Lists the save folder's own files plus the files NearBeam saved into its subfolders
+            (auto-organize, folder uploads). Whatever else those subfolders hold stays private:
+            the save folder may be a busy one like Downloads."""
             save_dir = config.save_directory
             files = []
-            if os.path.exists(save_dir) and os.path.isdir(save_dir):
+            if os.path.isdir(save_dir):
                 root_real = os.path.realpath(save_dir)
-                seen_dirs = {root_real}
                 try:
-                    for walk_root, dirnames, filenames in os.walk(save_dir):
-                        _filter_walk_dirs(root_real, walk_root, dirnames, seen_dirs, skip_hidden=True)
-                        for fname in filenames:
-                            if fname.startswith("."):
-                                continue
-                            fpath = os.path.join(walk_root, fname)
-                            if not inside_folder(root_real, fpath):
-                                continue
-                            try:
-                                stat = os.stat(fpath)
-                            except OSError:
-                                continue
-                            rel = os.path.relpath(fpath, save_dir).replace("\\", "/")
-                            folder = os.path.dirname(rel).replace("\\", "/")
-                            size = stat.st_size
-                            files.append({
-                                "filename": fname,
-                                "rel_path": rel,
-                                "folder": folder if folder != "." else "",
-                                "size": size,
-                                "formatted_size": format_size(size),
-                                "modified": _format_mtime(stat.st_mtime),
-                                "mtime": stat.st_mtime,
-                                "category": get_file_type_category(fname),
-                                "has_thumb": is_thumbnailable(fname),
-                            })
-                except Exception as e:
+                    with os.scandir(save_dir) as entries:
+                        candidates = [e.path for e in entries if e.is_file()]
+                except OSError as e:
                     print(f"Error scanning save directory: {e}")
+                    candidates = []
+                seen = set()
+                for fpath in candidates + config.get_received_files():
+                    key = _path_key(fpath)
+                    # inside_folder also drops files saved under an older save folder
+                    if key in seen or not inside_folder(root_real, fpath) or not os.path.isfile(fpath):
+                        continue
+                    seen.add(key)
+                    rel = os.path.relpath(os.path.realpath(fpath), root_real).replace("\\", "/")
+                    if any(p.startswith(".") for p in rel.split("/")):
+                        continue  # hidden partial uploads
+                    try:
+                        stat = os.stat(fpath)
+                    except OSError:
+                        continue
+                    fname = os.path.basename(rel)
+                    folder = os.path.dirname(rel)
+                    size = stat.st_size
+                    files.append({
+                        "filename": fname,
+                        "rel_path": rel,
+                        "folder": folder,
+                        "size": size,
+                        "formatted_size": format_size(size),
+                        "modified": _format_mtime(stat.st_mtime),
+                        "mtime": stat.st_mtime,
+                        "category": get_file_type_category(fname),
+                        "has_thumb": is_thumbnailable(fname),
+                    })
 
             files.sort(key=lambda x: x.get("mtime", 0), reverse=True)
             return jsonify({"files": files, "save_directory": save_dir})
@@ -3214,7 +3255,7 @@ class NearBeamServer:
             if not target:
                 return jsonify({"error": "File not found"}), 404
             mime_type, _ = mimetypes.guess_type(target)
-            return send_file(target, mimetype=mime_type or "application/octet-stream", conditional=True)
+            return no_script_inline(send_file(target, mimetype=mime_type or "application/octet-stream", conditional=True))
 
         # --- Shared Clipboard Endpoints (Text + Rich Images / Screenshots NB-07) ---
 
@@ -3351,12 +3392,13 @@ class NearBeamServer:
                 ext = "gif"
 
             as_download = request.args.get("download") == "1"
-            return send_file(
+            # The mime came from whichever device posted the image (it can claim SVG or HTML).
+            return no_script_inline(send_file(
                 io.BytesIO(img_bytes),
                 mimetype=img_mime,
                 as_attachment=as_download,
                 download_name=f"nearbeam_clipboard_{img_id}.{ext}",
-            )
+            ))
 
         @app.route("/api/clipboard/image/clear", methods=["POST"])
         def api_clipboard_image_clear():

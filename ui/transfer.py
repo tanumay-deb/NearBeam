@@ -23,6 +23,7 @@ PARALLEL_CHUNK_SIZE = 8 * 1024 * 1024
 PARALLEL_THRESHOLD = 16 * 1024 * 1024
 DEFAULT_MAX_STREAMS = 4
 PIECE_SIZE = 256 * 1024  # cancel is checked between pieces, so it works mid-chunk
+CONFIRM_TIMEOUT = 80.0  # outlasts the receiver's 60 s socket timeout for a stalled chunk request
 
 _RETRYABLE_CONN_ERRORS = (
     http.client.RemoteDisconnected,
@@ -86,6 +87,7 @@ class OutgoingTransfer:
         self._cancelled = False
         self._started = False
         self._remote_started = False
+        self._remote_completed = False
         self._done_lock = threading.Lock()
         self._done_emitted = False
         self._done_event = threading.Event()
@@ -258,6 +260,11 @@ class OutgoingTransfer:
                         raise _Cancelled()
                     detail = body.decode("utf-8", "ignore")[:160].strip()
                     raise RuntimeError(f"HTTP status {status}" + (f": {detail}" if detail else ""))
+                try:
+                    if json.loads(body or b"{}").get("completed"):
+                        self._remote_completed = True
+                except (ValueError, AttributeError):
+                    pass
                 return
             except _Cancelled:
                 self._close_connection(conn_holder)
@@ -318,6 +325,8 @@ class OutgoingTransfer:
                     self._run_parallel(total_chunks, t0)
                 else:
                     self._run_sequential(total_chunks, t0)
+                if not self._cancelled and not self._remote_completed:
+                    self._await_remote_completion()
 
                 if self._cancelled:
                     if self._remote_started:
@@ -422,6 +431,23 @@ class OutgoingTransfer:
             if self._cancelled:
                 raise _Cancelled()
             yield data[i:i + PIECE_SIZE]
+
+    def _await_remote_completion(self):
+        """Every chunk got a 200 but none said completed (a request for a chunk was still open on
+        the receiver): only the receiver's own status counts as success."""
+        status_url = f"{self.chunk_url[: -len('/chunk')]}/status/{urllib.parse.quote(self.session_id)}"
+        deadline = time.monotonic() + CONFIRM_TIMEOUT
+        while time.monotonic() < deadline:
+            if self._cancelled:
+                raise _Cancelled()
+            try:
+                with urllib.request.urlopen(status_url, timeout=5.0) as resp:
+                    if json.loads(resp.read() or b"{}").get("completed"):
+                        return
+            except Exception:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError("The receiving PC didn't confirm the file")
 
     def _abort_remote(self, timeout: float = 2.0):
         """Ask the receiver to delete its partial temp file."""

@@ -299,6 +299,66 @@ class TestMeshAddressChange(unittest.TestCase):
         self.assertEqual(m._leader_announcement()["ip"], "10.0.0.9")
 
 
+class TestThirdReview(ServerCase):
+    def test_previews_never_run_scripts_on_nearbeam(self):
+        # Any Wi-Fi device can upload evil.html; opened as a preview it must not script this origin,
+        # where it could use a paired phone's delete rights.
+        os.makedirs(self.cfg.save_directory, exist_ok=True)
+        for folder in (self.cfg.save_directory, self.share):
+            for name in ("evil.html", "evil.svg", "doc.pdf"):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(b"<script>alert(1)</script>")
+        share_id = self.cfg.add_safe_folder(self.share)["id"]
+        for url in ("/api/received/preview/evil.html", "/api/received/preview/evil.svg",
+                    f"/api/safelist/preview?folder_id={share_id}&subpath=evil.html"):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 200, url)
+            self.assertEqual(r.headers.get("Content-Security-Policy"), "sandbox", url)
+            self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff", url)
+        pdf = self.client.get("/api/received/preview/doc.pdf")
+        self.assertIsNone(pdf.headers.get("Content-Security-Policy"))  # browsers won't show a PDF in a sandbox
+        self.assertEqual(pdf.headers.get("X-Content-Type-Options"), "nosniff")
+        # A clipboard "image" posted as SVG gets the same treatment.
+        self.client.post("/api/clipboard/image", data=b"<svg onload='alert(1)'/>", headers={"Content-Type": "image/svg+xml"})
+        self.assertEqual(self.client.get("/api/clipboard/image").headers.get("Content-Security-Policy"), "sandbox")
+
+    def test_parallel_upload_cannot_reserve_the_last_free_space(self):
+        # The first parallel chunk reserves the whole declared size at once, before any data.
+        from collections import namedtuple
+        from unittest import mock
+        usage = namedtuple("usage", "total used free")(10 * 1024**3, 9 * 1024**3, srv_mod.DISK_RESERVE_BYTES + 100)
+
+        def first_chunk(sid, size):
+            return self.client.post("/api/upload/chunk", data=b"x", headers={
+                "X-Parallel": "1", "X-Session-Id": sid, "X-Filename": "big.bin", "X-Chunk-Index": "0",
+                "X-Total-Chunks": "2", "X-Chunk-Offset": "0", "X-File-Size": str(size),
+                "Content-Type": "application/octet-stream"})
+
+        with mock.patch.object(srv_mod.shutil, "disk_usage", lambda path: usage):
+            self.assertEqual(first_chunk("big-1", 200).status_code, 507)
+            self.assertEqual([n for n in os.listdir(self.cfg.save_directory) if n.endswith(".tmp")], [])
+            self.assertEqual(first_chunk("fits-1", 100).status_code, 200)
+
+    def test_received_lists_only_files_nearbeam_saved(self):
+        # Save folder pointed at a busy folder like Downloads: its existing subfolders stay private,
+        # even when a device names its upload folder after one of them.
+        private = os.path.join(self.cfg.save_directory, "Tax 2025")
+        os.makedirs(private)
+        with open(os.path.join(private, "return.pdf"), "wb") as f:
+            f.write(b"private")
+        r = self.client.post("/api/upload/chunk", data=b"hi", headers={
+            "X-Session-Id": "into-tax", "X-Filename": "note.txt", "X-Chunk-Index": "0", "X-Total-Chunks": "1",
+            "X-Chunk-Offset": "0", "X-File-Size": "2", "X-Relative-Dir": "Tax 2025",
+            "Content-Type": "application/octet-stream"})
+        self.assertEqual(r.status_code, 200)
+        listed = {f["rel_path"] for f in self.client.get("/api/received").get_json()["files"]}
+        self.assertEqual(listed, {"Tax 2025/note.txt"})
+        self.assertEqual(self.client.get("/api/received/download/Tax 2025/return.pdf").status_code, 404)
+        ok = self.client.get("/api/received/download/Tax 2025/note.txt")
+        self.assertEqual(ok.data, b"hi")
+        ok.close()
+
+
 class TestLeaderBeacon(unittest.TestCase):
     def test_leaders_probe_so_old_version_leaders_answer(self):
         m = MeshManager(port=5000, device_name="NEW")

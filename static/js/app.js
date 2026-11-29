@@ -2833,6 +2833,25 @@ class TransferManager {
     }
   }
 
+  // Every chunk is in but no reply said completed: the PC is still finishing (a request for a
+  // chunk is still open there) or lost the session. Only its word counts as success.
+  async confirmCompletion(t) {
+    const base = this.getCancelBaseUrl(t.uploadUrl);
+    // 80 s outlasts the PC's 60 s socket timeout for a stalled request.
+    for (let i = 0; i < 40 && !t.cancelled && !t.finished && !t.failed; i++) {
+      try {
+        const res = await fetch(`${base}/api/upload/status/${encodeURIComponent(t.sessionId)}`);
+        const status = res.ok ? await res.json() : null;
+        if (status && status.completed) {
+          this.completeTransfer(t, status.file || null);
+          return;
+        }
+      } catch (e) {}
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    this.markTransferFailed(t, "The PC didn't confirm the file");
+  }
+
   pumpChunks(sessionId) {
     const t = this.activeTransfers.get(sessionId);
     if (!t || t.paused || t.cancelled || t.finished || t.failed) return;
@@ -2900,7 +2919,7 @@ class TransferManager {
         } else if (t.pendingChunks.length > 0) {
           this.pumpChunks(sessionId);
         } else if (t.inFlightXhrs.size === 0 && t.completedChunks.size >= t.totalChunks) {
-          this.completeTransfer(t, resp.file || null);
+          this.confirmCompletion(t);
         }
       } else {
         t.chunkLoaded.delete(chunkIndex);
