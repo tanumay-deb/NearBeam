@@ -393,7 +393,7 @@ from core.thumbnails import THUMB_PX, is_thumbnailable, make_thumbnail, shutdown
 from core.version import APP_VERSION, check_for_updates
 
 TRUST_COOKIE_NAME = "nearbeam_trust"
-# A parallel upload reserves its whole declared size up front; never let one take the drive below this.
+# A parallel upload whose declared size would leave the drive below this is refused up front.
 DISK_RESERVE_BYTES = 1024 ** 3
 PAIR_CODE_TTL_SECONDS = 120
 PAIR_CODE_MAX_ATTEMPTS = 5
@@ -776,7 +776,6 @@ class NearBeamServer:
         self._session_locks: Dict[str, threading.Lock] = {}
         self._cancelled_uploads: "OrderedDict[str, float]" = OrderedDict()
         self._parallel_sessions: Dict[str, Dict[str, Any]] = {}
-        self._prealloc_lock = threading.Lock()  # free-space check + reservation as one step
 
         self.current_ip = get_local_ip()
         threading.Thread(target=self._watch_network, daemon=True).start()
@@ -1801,26 +1800,6 @@ class NearBeamServer:
                 temp_path = os.path.join(save_dir, f".{session_id}.tmp")
                 if os.path.exists(temp_path):
                     return jsonify({"error": "Session is already active in sequential mode"}), 409
-                with self._prealloc_lock:
-                    # Preallocating takes the declared size from the disk at once, before any data:
-                    # one request could otherwise fill the drive without sending a byte.
-                    try:
-                        free = shutil.disk_usage(save_dir).free
-                    except OSError:
-                        free = None
-                    if free is not None and file_size > free - DISK_RESERVE_BYTES:
-                        return jsonify({"error": "Not enough free space on the PC"}), 507
-                    try:
-                        with open(temp_path, "wb") as prealloc:
-                            if file_size > 0:
-                                prealloc.truncate(file_size)
-                    except OSError:
-                        try:
-                            if os.path.exists(temp_path):
-                                os.remove(temp_path)
-                        except OSError:
-                            pass
-                        raise
                 sess = {
                     "temp_path": temp_path,
                     "dest_dir": dest_dir,  # locked for session (e.g. across midnight in date mode)
@@ -1835,7 +1814,25 @@ class NearBeamServer:
                     "created_at": time.time(),
                     "last_active": time.time(),
                 }
-                with self._upload_state_lock:
+                # Refuse up front what won't fit, counting the rest other big uploads still have to
+                # write (idle for 10 minutes: given up). A piece written far ahead makes Windows
+                # allocate everything before it, so one request could otherwise fill the drive.
+                with self._upload_state_lock:  # check + register as one step: two starts can't share the room
+                    now = time.time()
+                    pending = sum(
+                        max(0, s["file_size"] - sum(s["chunk_progress"].values()))
+                        for s in self._parallel_sessions.values()
+                        if now - s["last_active"] < 600
+                    )
+                    try:
+                        free = shutil.disk_usage(save_dir).free
+                    except OSError:
+                        free = None
+                    if free is not None and file_size > free - pending - DISK_RESERVE_BYTES:
+                        return jsonify({"error": "Not enough free space on the PC"}), 507
+                    # Not preallocated: the file grows as pieces land, so an abandoned upload holds
+                    # only what arrived (Windows zero-fills gaps either way).
+                    open(temp_path, "wb").close()
                     self._parallel_sessions[session_id] = sess
             else:
                 if (
@@ -3195,41 +3192,50 @@ class NearBeamServer:
             """Lists the save folder's own files plus the files NearBeam saved into its subfolders
             (auto-organize, folder uploads). Whatever else those subfolders hold stays private:
             the save folder may be a busy one like Downloads."""
+            # Listing only shows names and sizes: the download routes do the strict (realpath)
+            # check, so this stays cheap on a save folder with thousands of loose files.
             save_dir = config.save_directory
             files = []
             if os.path.isdir(save_dir):
-                root_real = os.path.realpath(save_dir)
+                found = []  # (rel_path, stat_result)
                 try:
                     with os.scandir(save_dir) as entries:
-                        candidates = [e.path for e in entries if e.is_file()]
+                        for e in entries:
+                            # Plain files only (a link could point anywhere); on Windows scandir already
+                            # holds their stat, elsewhere a file deleted mid-scan is just skipped.
+                            try:
+                                if not e.name.startswith(".") and e.is_file(follow_symlinks=False):
+                                    found.append((e.name, e.stat(follow_symlinks=False)))
+                            except OSError:
+                                continue
                 except OSError as e:
                     print(f"Error scanning save directory: {e}")
-                    candidates = []
-                seen = set()
-                for fpath in candidates + config.get_received_files():
+                save_prefix = os.path.join(_path_key(save_dir), "")
+                seen = {_path_key(os.path.join(save_dir, rel)) for rel, _ in found}
+                for fpath in config.get_received_files():
                     key = _path_key(fpath)
-                    # inside_folder also drops files saved under an older save folder
-                    if key in seen or not inside_folder(root_real, fpath) or not os.path.isfile(fpath):
-                        continue
+                    if key in seen or not key.startswith(save_prefix):
+                        continue  # listed already, or saved under an older save folder
                     seen.add(key)
-                    rel = os.path.relpath(os.path.realpath(fpath), root_real).replace("\\", "/")
+                    rel = os.path.relpath(fpath, save_dir).replace("\\", "/")
                     if any(p.startswith(".") for p in rel.split("/")):
-                        continue  # hidden partial uploads
+                        continue
                     try:
-                        stat = os.stat(fpath)
+                        st = os.stat(fpath)
                     except OSError:
                         continue
+                    if stat.S_ISREG(st.st_mode):
+                        found.append((rel, st))
+                for rel, st in found:
                     fname = os.path.basename(rel)
-                    folder = os.path.dirname(rel)
-                    size = stat.st_size
                     files.append({
                         "filename": fname,
                         "rel_path": rel,
-                        "folder": folder,
-                        "size": size,
-                        "formatted_size": format_size(size),
-                        "modified": _format_mtime(stat.st_mtime),
-                        "mtime": stat.st_mtime,
+                        "folder": os.path.dirname(rel),
+                        "size": st.st_size,
+                        "formatted_size": format_size(st.st_size),
+                        "modified": _format_mtime(st.st_mtime),
+                        "mtime": st.st_mtime,
                         "category": get_file_type_category(fname),
                         "has_thumb": is_thumbnailable(fname),
                     })

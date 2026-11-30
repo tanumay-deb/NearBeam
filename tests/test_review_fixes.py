@@ -322,8 +322,17 @@ class TestThirdReview(ServerCase):
         self.client.post("/api/clipboard/image", data=b"<svg onload='alert(1)'/>", headers={"Content-Type": "image/svg+xml"})
         self.assertEqual(self.client.get("/api/clipboard/image").headers.get("Content-Security-Policy"), "sandbox")
 
-    def test_parallel_upload_cannot_reserve_the_last_free_space(self):
-        # The first parallel chunk reserves the whole declared size at once, before any data.
+    def test_unfinished_parallel_upload_holds_only_what_arrived(self):
+        # A phone that gives up halfway must not keep the whole declared size on the disk.
+        r = self.client.post("/api/upload/chunk", data=b"x" * 1000, headers={
+            "X-Parallel": "1", "X-Session-Id": "half-1", "X-Filename": "big.bin", "X-Chunk-Index": "0",
+            "X-Total-Chunks": "2", "X-Chunk-Offset": "0", "X-File-Size": str(10 * 1024 * 1024),
+            "Content-Type": "application/octet-stream"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(os.path.getsize(os.path.join(self.cfg.save_directory, ".half-1.tmp")), 1000)
+
+    def test_parallel_upload_cannot_take_the_last_free_space(self):
+        # One request declaring a huge size could otherwise fill the drive with a single far-off piece.
         from collections import namedtuple
         from unittest import mock
         usage = namedtuple("usage", "total used free")(10 * 1024**3, 9 * 1024**3, srv_mod.DISK_RESERVE_BYTES + 100)
@@ -337,7 +346,12 @@ class TestThirdReview(ServerCase):
         with mock.patch.object(srv_mod.shutil, "disk_usage", lambda path: usage):
             self.assertEqual(first_chunk("big-1", 200).status_code, 507)
             self.assertEqual([n for n in os.listdir(self.cfg.save_directory) if n.endswith(".tmp")], [])
-            self.assertEqual(first_chunk("fits-1", 100).status_code, 200)
+            self.assertEqual(first_chunk("fits-1", 100).status_code, 200)  # 1 byte in, 99 still to come
+            # Two big uploads starting at once can't both count on the same free space...
+            self.assertEqual(first_chunk("second-1", 100).status_code, 507)
+            # ...but one abandoned for 10 minutes stops holding it.
+            self.server._parallel_sessions["fits-1"]["last_active"] -= 601
+            self.assertEqual(first_chunk("second-1", 100).status_code, 200)
 
     def test_received_lists_only_files_nearbeam_saved(self):
         # Save folder pointed at a busy folder like Downloads: its existing subfolders stay private,
@@ -351,6 +365,12 @@ class TestThirdReview(ServerCase):
             "X-Chunk-Offset": "0", "X-File-Size": "2", "X-Relative-Dir": "Tax 2025",
             "Content-Type": "application/octet-stream"})
         self.assertEqual(r.status_code, 200)
+        # Files saved under an older save folder, including one whose name merely starts the same.
+        for old in (os.path.join(self.tmp, "old_recv", "a.txt"), os.path.join(self.cfg.save_directory + "2", "b.txt")):
+            os.makedirs(os.path.dirname(old))
+            with open(old, "wb") as f:
+                f.write(b"old")
+            self.cfg.add_transfer_history({"filename": os.path.basename(old), "direction": "received", "saved_path": old})
         listed = {f["rel_path"] for f in self.client.get("/api/received").get_json()["files"]}
         self.assertEqual(listed, {"Tax 2025/note.txt"})
         self.assertEqual(self.client.get("/api/received/download/Tax 2025/return.pdf").status_code, 404)
